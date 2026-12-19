@@ -1,0 +1,86 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Baixar texturas (Higgsfield)
+        continue-on-error: true
+        run: bash tools/fetch_textures.sh
+
+      - name: Instalar export templates
+        run: |
+          DST="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$(dirname "$DST")"
+          for SRC in "/root/.local/share/godot/export_templates/${GODOT_VERSION}.stable" "/root/.local/share/godot/templates/${GODOT_VERSION}.stable"; do
+            if [ -d "$SRC" ] && [ "$SRC" != "$DST" ]; then cp -r "$SRC" "$DST"; fi
+          done
+          ls "$DST" | head
+
+      - name: Criar keystore de debug
+        run: |
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey \
+            -keypass android -keystore /root/debug.keystore -storepass android \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+
+      - name: Configurar Godot para Android
+        run: |
+          JAVA_HOME_DETECTED="$(dirname "$(dirname "$(readlink -f "$(which javac)")")")"
+          mkdir -p "$HOME/.config/godot"
+          for f in editor_settings-4.tres editor_settings-4.3.tres; do
+            cat > "$HOME/.config/godot/$f" <<CFG
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "/usr/lib/android-sdk"
+          export/android/java_sdk_path = "$JAVA_HOME_DETECTED"
+          export/android/debug_keystore = "/root/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          CFG
+          done
+
+      - name: Importar recursos do projeto
+        run: godot --headless --verbose --path . --import || true
+
+      - name: Verificar scripts (erros aparecem como anotações)
+        continue-on-error: true
+        run: godot --headless --path . --script tools/validate.gd 2>&1 | tee validate.log
+
+      - name: Exportar APK Android (debug)
+        run: |
+          mkdir -p build/android
+          godot --headless --verbose --path . --export-debug "Android" build/android/gta-brasil.apk 2>&1 | tee export.log
+          if grep -E "SCRIPT ERROR|Parse Error" export.log; then echo "::warning::Há erros de script no log (veja export.log)"; fi
+          test -f build/android/gta-brasil.apk || { echo "::error::O APK não foi gerado. Veja export.log acima."; exit 1; }
+
+      - name: Enviar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta-brasil-apk
+          path: build/android/gta-brasil.apk
+          if-no-files-found: error
+
+      - name: Enviar logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            export.log
+            validate.log
+          if-no-files-found: ignore
